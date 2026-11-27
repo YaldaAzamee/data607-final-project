@@ -1,0 +1,405 @@
+---
+title: "Alcohol Consumption and Liver Cirrhosis Deaths Around the World"
+subtitle: "DATA 607 Final Project — Fall 2026"
+author: "Yalda Azamee"
+date: 11/26/2026
+format:
+  html:
+    embed-resources: true
+---
+
+## 1. Introduction
+
+**Research question.** Do countries with higher alcohol consumption per person have higher death rates from liver cirrhosis, and does this relationship differ across world regions and income groups?
+
+**Hypothesis.** Countries with higher alcohol consumption will have higher liver cirrhosis death rates, even after accounting for national income.
+
+**Why it matters.** Alcohol is a leading preventable cause of death, and liver cirrhosis is one of the diseases most closely linked to heavy drinking. Drinking habits vary widely across countries, making this a meaningful global health question.
+
+**Data sources (two formats):**
+
+| Source | Format | What it gives us |
+|------------------------|------------------------|------------------------|
+| WHO Global Health Observatory OData API, indicator `SA_0000001457` | JSON (web API) | Age-standardized liver cirrhosis death rate per 100,000 people, ages 15+, 2019 |
+| World Bank World Development Indicators, indicator `SH.ALC.PCAP.LI` | CSV inside a ZIP download | Total alcohol consumption per capita (liters of pure alcohol, ages 15+), plus a metadata file with each country's region and income group |
+
+## 2. Setup
+
+```{r setup}
+library(tidyverse)   # dplyr, tidyr, readr, ggplot2, stringr, purrr
+library(httr2)       # calling the WHO API
+library(jsonlite)    # parsing JSON
+library(broom)       # tidy model output
+library(knitr)       # tables
+library(ggrepel)     # non-overlapping point labels
+library(sf)            # NEW: simple features (spatial data)
+library(rnaturalearth) # NEW: world country boundaries (also needs rnaturalearthdata installed)
+
+theme_set(theme_minimal(base_size = 12))
+
+# Data are downloaded once and saved in data/ so the project is reproducible
+# even if an API changes. Set to TRUE to force a fresh download.
+refresh_data <- FALSE
+dir.create("data", showWarnings = FALSE)
+```
+
+## 3. Data Acquisition
+
+### 3.1 WHO Global Health Observatory API (JSON)
+
+The WHO GHO exposes its indicators through an OData REST API. A `GET` request to the indicator endpoint returns a JSON object whose `value` field is an array of records — one per country × year × sex × age group.
+
+```{r acquire-WHOData}
+who_url  <- "https://ghoapi.azureedge.net/api/SA_0000001457"
+who_file <- "data/who_cirrhosis_raw.json"
+
+if (refresh_data || !file.exists(who_file)) {
+  resp <- request(who_url) |>
+    req_user_agent("DATA607 student project") |>
+    req_retry(max_tries = 3) |>
+    req_perform()
+
+  stopifnot(resp_status(resp) == 200)
+  writeLines(resp_body_string(resp), who_file)
+}
+
+who_json <- fromJSON(who_file)
+who_raw  <- who_json$value |> as_tibble()
+
+# The OData API would include "@odata.nextLink" if results were split into pages
+stopifnot(is.null(who_json[["@odata.nextLink"]]))
+
+glimpse(who_raw)
+```
+
+The raw API data has `r nrow(who_raw)` rows. Each country appears several times because the data is split by sex (`Dim1`) and age group (`Dim2`):
+
+```{r who-dims}
+who_raw |> count(TimeDim, Dim1, Dim2) |> kable()
+```
+
+### 3.2 World Bank WDI (CSV in a ZIP file)
+
+The World Bank provides the indicator as a ZIP archive containing three CSV files: the data (wide format, one column per year), country metadata (region and income group), and indicator metadata.
+
+```{r acquire-WB}
+wb_url <- "https://api.worldbank.org/v2/en/indicator/SH.ALC.PCAP.LI?downloadformat=csv"
+wb_dir <- "data/worldbank"
+
+# File names contain a version number that changes over time, so match by pattern
+find_wb_file <- function(pattern) {
+  list.files(wb_dir, pattern = pattern, full.names = TRUE)
+}
+
+# Download if either required file is missing (not just if the folder is missing)
+if (refresh_data || length(find_wb_file("^API_")) == 0 ||
+    length(find_wb_file("^Metadata_Country")) == 0) {
+  zip_path <- tempfile(fileext = ".zip")
+  download.file(wb_url, zip_path, mode = "wb", quiet = TRUE)
+  unzip(zip_path, exdir = wb_dir)
+}
+
+wb_data_file <- find_wb_file("^API_")
+wb_meta_file <- find_wb_file("^Metadata_Country")
+stopifnot(length(wb_data_file) == 1, length(wb_meta_file) == 1)
+
+# The first 4 lines of the data file are notes, not data
+wb_raw  <- read_csv(wb_data_file, skip = 4, show_col_types = FALSE)
+wb_meta <- read_csv(wb_meta_file, show_col_types = FALSE)
+
+wb_raw |> select(1:4, `2015`:`2020`) |> head() |> kable()
+```
+
+## 4. Data Preparation
+
+### 4.1 Tidy the WHO JSON
+
+We keep only the rows for **both sexes**, **ages 15+**, and **2019**, so that each country has exactly one value.
+
+```{r tidy-WHO}
+who <- who_raw |>
+  filter(
+    SpatialDimType == "COUNTRY",
+    TimeDim == 2019,
+    Dim1 == "SEX_BTSX",
+    Dim2 == "AGEGROUP_YEARS15PLUS"
+  ) |>
+  transmute(
+    iso3       = SpatialDim,
+    who_region = ParentLocation,
+    cirrhosis  = NumericValue
+  )
+
+# Check: one row per country
+stopifnot(!any(duplicated(who$iso3)))
+nrow(who)
+```
+
+### 4.2 Reshape the World Bank data from wide to long
+
+The World Bank file stores each year as its own column (`1960`, `1961`, …). We pivot it to long format so that `year` becomes a variable, convert `year` from text to an integer, and then filter to 2019.
+
+```{r tidy-WB}
+wb_long <- wb_raw |>
+  select(country = `Country Name`, iso3 = `Country Code`, matches("^\\d{4}$")) |>
+  pivot_longer(
+    cols      = matches("^\\d{4}$"),
+    names_to  = "year",
+    values_to = "alcohol"
+  ) |>
+  mutate(year = as.integer(year))
+
+dim(wb_raw)
+dim(wb_long)
+
+alcohol_2019 <- wb_long |>
+  filter(year == 2019) |>
+  select(iso3, country, alcohol)
+```
+
+### 4.3 Remove regional aggregates
+
+The World Bank file mixes real countries with aggregates such as "World", "Euro area", or "Low income". In the metadata file, aggregates have a blank `Region`, which we use to drop them. We also order the income groups from low to high.
+
+```{r tidy-meta}
+wb_meta |> filter(is.na(Region)) |> select(`Country Code`, TableName) |> head(8) |> kable()
+
+countries <- wb_meta |>
+  filter(!is.na(Region)) |>
+  transmute(
+    iso3      = `Country Code`,
+    wb_region = Region,
+    income    = factor(IncomeGroup,
+                       levels = c("Low income", "Lower middle income",
+                                  "Upper middle income", "High income"))
+  )
+```
+
+### 4.4 Join the sources on ISO3 country code
+
+We start from the WHO countries and use left joins, so that any country without a World Bank match shows up as missing instead of silently disappearing.
+
+```{r join}
+joined <- who |>
+  left_join(alcohol_2019, by = "iso3") |>
+  left_join(countries,    by = "iso3")
+
+# Missing-data summary after joining
+joined |>
+  summarise(
+    total_countries   = n(),
+    missing_alcohol   = sum(is.na(alcohol)),
+    missing_cirrhosis = sum(is.na(cirrhosis)),
+    missing_income    = sum(is.na(income))
+  ) |>
+  kable()
+
+df <- joined |> drop_na(alcohol, cirrhosis, income)
+```
+
+The final analysis dataset has **`r nrow(df)` countries**. All countries with complete data were retained for the final analysis.
+
+```{r preview}
+df |> arrange(desc(cirrhosis)) |> head(10) |> kable(digits = 1)
+```
+
+## 5. Exploratory Analysis
+
+### 5.1 Distributions
+
+```{r histograms, fig.height=4}
+df |>
+  pivot_longer(c(alcohol, cirrhosis), names_to = "variable") |>
+  mutate(variable = recode(variable,
+    alcohol   = "Alcohol consumption (liters per capita, 15+)",
+    cirrhosis = "Cirrhosis deaths per 100,000 (15+)")) |>
+  ggplot(aes(value)) +
+  geom_histogram(bins = 25, fill = "steelblue", color = "white") +
+  facet_wrap(~ variable, scales = "free") +
+  labs(x = NULL, y = "Number of countries",
+       title = "Distribution of the two main variables, 2019")
+```
+
+```{r summary-table}
+df |>
+  group_by(income) |>
+  summarise(
+    countries          = n(),
+    mean_alcohol       = mean(alcohol),
+    median_alcohol     = median(alcohol),
+    mean_cirrhosis     = mean(cirrhosis),
+    median_cirrhosis   = median(cirrhosis)
+  ) |>
+  kable(digits = 1, caption = "Summary by World Bank income group")
+```
+
+Both variables are right-skewed. Average alcohol consumption is higher in higher-income groups, while average cirrhosis death rates are highest in low-income countries. This is an association only; it does not explain why the differences exist, but it suggests income may confound the alcohol–cirrhosis relationship.
+
+### 5.2 World maps (new technique: `sf` + `rnaturalearth`)
+
+`rnaturalearth` supplies country boundary polygons as an `sf` object (a data frame with a geometry column). We join our data to it by ISO3 code and draw choropleth maps with `geom_sf()`. We use the `iso_a3_eh` column because the plain `iso_a3` column has missing codes for a few countries such as France and Norway.
+
+```{r maps-prep}
+world <- ne_countries(scale = "medium", returnclass = "sf") |>
+  select(iso3 = iso_a3_eh, geometry) |>
+  filter(iso3 != "ATA")   # drop Antarctica
+
+world_df <- world |> left_join(df, by = "iso3")
+```
+
+```{r map-alcohol, fig.height=4.5}
+ggplot(world_df) +
+  geom_sf(aes(fill = alcohol), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "magma", direction = -1, na.value = "grey90",
+                       name = "Liters per\ncapita") +
+  labs(title = "Alcohol consumption per capita (15+), 2019",
+       caption = "Source: World Bank WDI (SH.ALC.PCAP.LI)") +
+  theme_void()
+```
+
+```{r map-cirrhosis, fig.height=4.5}
+ggplot(world_df) +
+  geom_sf(aes(fill = cirrhosis), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "rocket", direction = -1, na.value = "grey90",
+                       name = "Deaths per\n100,000") +
+  labs(title = "Liver cirrhosis death rate (age-standardized, 15+), 2019",
+       caption = "Source: WHO Global Health Observatory (SA_0000001457)") +
+  theme_void()
+```
+
+The maps show the mismatch clearly: the heaviest-drinking region (Europe) is not where cirrhosis deaths are highest. Cirrhosis deaths are concentrated in Africa, Egypt, Mongolia and parts of Southeast Asia.
+
+### 5.3 Scatterplot
+
+```{r scatter, fig.width=9, fig.height=5.5}
+label_df <- df |> slice_max(cirrhosis, n = 6) |>
+  bind_rows(df |> slice_max(alcohol, n = 3))
+
+ggplot(df, aes(alcohol, cirrhosis)) +
+  geom_point(aes(color = income), size = 2.3, alpha = 0.8) +
+  geom_smooth(method = "lm", se = TRUE, color = "black", linewidth = 0.8) +
+  geom_text_repel(data = label_df, aes(label = country), size = 3) +
+  scale_color_brewer(palette = "RdYlBu", name = "Income group") +
+  labs(x = "Alcohol consumption (liters of pure alcohol per capita, 15+)",
+       y = "Cirrhosis deaths per 100,000 (age-standardized)",
+       title = "Alcohol Consumption and Liver Cirrhosis Death Rates Across Countries",
+       subtitle = "Black line = simple linear fit across all countries")
+```
+
+## 6. Statistical Analysis
+
+### 6.1 Correlation
+
+```{r correlation}
+pearson <- cor.test(
+  df$alcohol,
+  df$cirrhosis,
+  method = "pearson"
+)
+
+tibble(
+  test = "Pearson correlation",
+  estimate = pearson$estimate,
+  p_value = pearson$p.value
+) |>
+  kable(digits = 4)
+```
+
+The overall correlation is **negative** (Pearson r = `r round(pearson$estimate, 2)`, p = `r signif(pearson$p.value, 2)`). Taken at face value, this would mean countries that drink more have *fewer* cirrhosis deaths — which is the opposite of our hypothesis.
+
+### 6.2 Simple and multiple linear regression
+
+We fit two models:
+
+1.  **Model 1 (simple):** cirrhosis \~ alcohol
+2.  **Model 2 (multiple):** cirrhosis \~ alcohol + income group (our main model, as proposed)
+
+```{r models}
+m1 <- lm(cirrhosis ~ alcohol, data = df)
+m2 <- lm(cirrhosis ~ alcohol + income, data = df)
+
+tidy(m2, conf.int = TRUE) |>
+  kable(digits = 3, caption = "Model 2: cirrhosis ~ alcohol + income group (reference: Low income)")
+
+bind_rows(
+  glance(m1) |> mutate(model = "M1: alcohol only"),
+  glance(m2) |> mutate(model = "M2: + income group")
+) |>
+  select(model, r.squared, adj.r.squared, AIC, nobs) |>
+  kable(digits = 3)
+
+anova(m1, m2)
+```
+
+```{r model-numbers, include=FALSE}
+b1 <- tidy(m1, conf.int = TRUE) |> filter(term == "alcohol")
+b2 <- tidy(m2, conf.int = TRUE) |> filter(term == "alcohol")
+```
+
+**What the models say:**
+
+- In **Model 1**, each extra liter of alcohol is associated with `r round(b1$estimate, 2)` cirrhosis deaths per 100,000 (p = `r signif(b1$p.value, 2)`).
+- Once we add income group in **Model 2**, the alcohol coefficient flips to `r round(b2$estimate, 2)` (95% CI `r round(b2$conf.low, 2)` to `r round(b2$conf.high, 2)`, p = `r signif(b2$p.value, 2)`). Within the same income group, more alcohol is associated with slightly *higher* cirrhosis deaths, but the effect is small and not statistically significant.
+- Income group substantially improves the model: R² rises from `r round(glance(m1)$r.squared, 2)` to `r round(glance(m2)$r.squared, 2)` when income is added.
+
+### 6.3 WHO regional comparison
+
+```{r by-region, fig.height=6}
+ggplot(df, aes(alcohol, cirrhosis)) +
+  geom_point(aes(color = income), alpha = 0.8) +
+  geom_smooth(method = "lm", se = FALSE, color = "black", linewidth = 0.7) +
+  facet_wrap(~ who_region, scales = "free") +
+  scale_color_brewer(palette = "RdYlBu", name = "Income group") +
+  labs(x = "Alcohol (liters per capita)", y = "Cirrhosis deaths per 100,000",
+       title = "Alcohol vs. cirrhosis within each WHO region") +
+  theme(legend.position = "bottom")
+```
+
+```{r region-table}
+region_fits <- df |>
+  group_by(who_region) |>
+  group_modify(~ tidy(lm(cirrhosis ~ alcohol, data = .x))) |>
+  filter(term == "alcohol") |>
+  left_join(df |> count(who_region, name = "countries"), by = "who_region") |>
+  select(who_region, countries, slope = estimate, std.error, p.value)
+
+region_fits |> kable(digits = 3, caption = "Slope of cirrhosis on alcohol within each WHO region")
+```
+
+The regional comparisons show that the relationship between alcohol consumption and cirrhosis death rates varies across WHO regions. However, the estimates should be interpreted cautiously because some regions have relatively few countries.
+
+## 7. Conclusions
+
+**Was the hypothesis supported?** No. We found no statistically significant association between alcohol consumption and cirrhosis death rates after accounting for income group.
+
+1.  **Without controls, the association is negative.** Countries with higher alcohol consumption tend to have *lower* cirrhosis death rates (r = `r round(pearson$estimate, 2)`, p = `r signif(pearson$p.value, 2)`). Alcohol consumption and cirrhosis death rates are both associated with income group, in opposite directions, which may explain this pattern.
+2.  **After controlling for income group, the alcohol coefficient is small, positive, and not statistically significant** (`r round(b2$estimate, 2)` deaths per 100,000 per liter, p = `r signif(b2$p.value, 2)`).
+3.  **Income group explains a substantial amount of variation in cirrhosis death rates in this analysis** (R² rises from `r round(glance(m1)$r.squared, 2)` to `r round(glance(m2)$r.squared, 2)`). At the same alcohol level, high-income countries have about `r round(-coef(m2)[["incomeHigh income"]])` fewer cirrhosis deaths per 100,000 than low-income countries.
+4.  **WHO regions:** the relationship between alcohol consumption and cirrhosis death rates varies across WHO regions. However, the estimates should be interpreted cautiously because some regions have relatively few countries.
+
+**Possible explanation.** Alcohol is only one cause of cirrhosis; chronic hepatitis B and C infections are also major causes worldwide (GBD 2017 Cirrhosis Collaborators, 2020). Egypt, which has the highest rate in our data despite very low alcohol consumption, has had one of the world's highest hepatitis C prevalences (Frank et al., 2000; Waked et al., 2020).
+
+**Limitations.**
+
+- This is an ecological (country-level) analysis; it cannot describe individual risk.
+- It uses a single year (2019), while cirrhosis develops over many years.
+- The alcohol figures are estimates and may miss unrecorded alcohol.
+- Hepatitis prevalence was not included in the models.
+
+## 8. Something New: `sf` and `rnaturalearth`
+
+This project introduced two packages not covered in class: `sf` and `rnaturalearth`. The `rnaturalearth` package provides geographical country boundaries, while `sf` allows spatial data to be processed and visualized in R. I used these packages to create choropleth maps of alcohol consumption and liver cirrhosis death rates across countries. One challenge was matching country codes between datasets; I addressed this by using the `iso_a3_eh` variable from Natural Earth.
+
+## 9. Reproducibility
+
+The code downloads the raw data from the WHO API and World Bank on the first run and saves a copy in the `data/` folder, which is included in the GitHub repository. Set `refresh_data <- TRUE` in the setup chunk to download fresh copies. 
+
+## 10. References
+
+- Frank, C., Mohamed, M. K., Strickland, G. T., et al. (2000). The role of parenteral antischistosomal therapy in the spread of hepatitis C virus in Egypt. *The Lancet*, 355(9207), 887–891.
+- GBD 2017 Cirrhosis Collaborators. (2020). The global, regional, and national burden of cirrhosis by cause in 195 countries and territories, 1990–2017. *The Lancet Gastroenterology & Hepatology*, 5(3), 245–266.
+- Massicotte, P., & South, A. *rnaturalearth: World Map Data from Natural Earth.* R package. <https://CRAN.R-project.org/package=rnaturalearth>
+- Pebesma, E. (2018). Simple Features for R: Standardized Support for Spatial Vector Data. *The R Journal*, 10(1), 439–446.
+- Waked, I., Esmat, G., Elsharkawy, A., et al. (2020). Screening and treatment program to eliminate hepatitis C in Egypt. *New England Journal of Medicine*, 382(12), 1166–1174.
+- World Bank. World Development Indicators: SH.ALC.PCAP.LI, Total alcohol consumption per capita. <https://data.worldbank.org/indicator/SH.ALC.PCAP.LI>
+- World Health Organization. Global Health Observatory OData API: SA_0000001457, Liver cirrhosis age-standardized death rates (15+). <https://ghoapi.azureedge.net/api/SA_0000001457>
